@@ -250,7 +250,8 @@ __device__ __forceinline__ void unpack8(const uint4 u, float f[8]) {
 
 // E4M3 pair (low byte = lower dim) to floats, exact (cvt.f16x2.e4m3x2, then FP16 -> FP32)
 __device__ __forceinline__ float2 e4m3x2_f2(uint32_t pair) {
-    return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3)));
+    const uint32_t h = e4m3x2_to_f16x2(pair);
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
 }
 
 // 8 E4M3 values (dims 8c..8c+7, byte 0 = lowest dim)

@@ -16,6 +16,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -100,6 +101,26 @@ __device__ __forceinline__ uint32_t sw_e2m1x2_to_f16x2(uint32_t b) {
   __half2 h = *reinterpret_cast<const __half2*>(&r);
   h = __hmul2(h, __half2(__ushort_as_half(0x7400), __ushort_as_half(0x7400)));  // 16384
   return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// E4M3 pair -> f16x2 / bf16x2: the cuda_fp8.hpp intrinsic (one cvt) on sm_90+, the bit-level decode on sm_86
+// (the header's own sm_86 fallback converts element by element with special-case branches: ~4x the
+// instructions, which made the FP8 GEMVs instruction-bound).
+__device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
+#if INGINE_SM90
+  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
+  return uint32_t(h.x) | (uint32_t(h.y) << 16);
+#else
+  return sw_e4m3x2_to_f16x2(u & 0xffffu);
+#endif
+}
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
+#if INGINE_SM90
+  const __nv_bfloat162_raw b = __nv_cvt_fp8x2_to_bf162raw(static_cast<__nv_fp8x2_storage_t>(u & 0xffffu), __NV_E4M3);
+  return uint32_t(b.x) | (uint32_t(b.y) << 16);
+#else
+  return sw_e4m3x2_to_bf16x2(u & 0xffffu);
+#endif
 }
 
 }  // namespace ingine::kernels
