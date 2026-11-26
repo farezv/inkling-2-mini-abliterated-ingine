@@ -55,7 +55,10 @@ int main(int argc, char** argv) {
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   const Weights w = load_weights(model_dir, true, s);
   const std::string abl_path = std::string(INGINE_SOURCE_DIR) + "/../ablation/inkling-2-mini-abliterated.safetensors";
-  const Ablation abl = load_ablation(std::ifstream(abl_path) ? abl_path : std::string());
+  // ampere-sm86 branch: the original model unless INGINE_TEST_ABLATION=1
+  const char* abl_env = std::getenv("INGINE_TEST_ABLATION");
+  const bool use_abl = abl_env && std::string(abl_env) == "1" && std::ifstream(abl_path);
+  const Ablation abl = load_ablation(use_abl ? abl_path : std::string());
   State st = make_state(max_ctx, true);
   const int chunk = std::max(2048, max_t);
   Prefiller pre(w, abl, chunk, s);

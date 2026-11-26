@@ -33,7 +33,8 @@ int main() {
   RuntimeOptions opt;
   opt.model_dir = model_dir;
   const std::string abl = std::string(INGINE_SOURCE_DIR) + "/../ablation/inkling-2-mini-abliterated.safetensors";
-  if (std::ifstream(abl)) opt.ablation = abl;
+  // ampere-sm86 branch: the original model unless INGINE_TEST_ABLATION=1
+  if (const char* e = std::getenv("INGINE_TEST_ABLATION"); e && std::string(e) == "1" && std::ifstream(abl)) opt.ablation = abl;
   opt.max_ctx = 262144;
   opt.dense_fp8 = true;
   opt.kv_fp8 = true;

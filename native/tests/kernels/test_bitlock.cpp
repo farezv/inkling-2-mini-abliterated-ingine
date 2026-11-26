@@ -279,7 +279,7 @@ uint64_t lock_attn_sliding(LockGen& g, int M) {
 // [M - 1][proj, proj_conv, head, moe nvfp4, moe mxfp8, sliding attention]
 constexpr int kLocks = 6;
 constexpr const char* kNames[kLocks] = {"proj", "proj_conv", "head", "moe nvfp4", "moe mxfp8", "attn sliding"};
-constexpr uint64_t kLock[8][kLocks] = {
+constexpr uint64_t kLockSm120[8][kLocks] = {
     {0xeaaffb36e3fef998ull, 0x790e36f18198ffb7ull, 0xb70817049b1d2fa3ull, 0xadb48f6d3cd579e9ull, 0x1434a3aac7348d9dull, 0x2a8f3dcf4b8c8d5bull},
     {0x6afd97ec2ce8db9full, 0x73631448743ab916ull, 0xbe6e8620ec2d5c91ull, 0x2a7fc99d95ff23baull, 0x9b208d3fb3498c1bull, 0xef4b0972e5ea3244ull},
     {0x441529aab368d641ull, 0x955503a16b61b392ull, 0x2647ab757a753f8full, 0x8497967345a92287ull, 0xd2168560902406fdull, 0xe4cbaf0c2d0c7bc2ull},
@@ -290,12 +290,29 @@ constexpr uint64_t kLock[8][kLocks] = {
     // attn sliding differs from 32489d5: that M = 8 build left 2 of 6 bias adds unfused; pinned to fmaf
     {0x96acab9db3688209ull, 0x0860e87ad1181b6bull, 0xed4e557d3be4bc9full, 0x40873edc05b60326ull, 0x1ead80b992b2cc6aull, 0xeb11175f858ef93eull},
 };
+// sm_86 (RTX 3090, ampere-sm86 branch): mma.sync accumulates differently from sm_120a, the software FP4/FP8
+// decodes and ptxas's FMA contraction for sm_86 give other bits for the same contracts (the FP64 oracles in
+// test_moe / test_dense / test_attn pass on both). Recorded on this branch at commit 9be0a06 + tests.
+constexpr uint64_t kLockSm86[8][kLocks] = {
+    {0xeaaffb36e3fef998ull, 0x790e36f18198ffb7ull, 0xb70817049b1d2fa3ull, 0x95f383aced6e315eull, 0xa84475ae5a0634c4ull, 0x2a8f3dcf4b8c8d5bull},
+    {0x92dd6b80b87f5996ull, 0xf8fd15853a2fb395ull, 0x6ec12fda055a92d2ull, 0x1a0890341370ce17ull, 0xeb84b861bb999757ull, 0x7bcce14792fdb4e7ull},
+    {0xb63d038858686786ull, 0x9f41209699a7a780ull, 0xce54e7d4be2384e1ull, 0x8f5f70fa78a87d98ull, 0x681856b6979e2ddfull, 0xdce495c052b5621dull},
+    {0x604e76d250fd523eull, 0x81065ad52e8e5223ull, 0x6e43846d857a6ff0ull, 0xbe72f2821c951bddull, 0x2f44b6f1e893e615ull, 0x58149a76eba483fcull},
+    {0xb1a02c43eae8b4b1ull, 0x4bb580285a0e9da9ull, 0xa7063333f434731full, 0x1242e3c1df457ae7ull, 0xd747943662205e4cull, 0xff513c94f2473e14ull},
+    {0xe18bf49c40d09468ull, 0xee14737292b9dab2ull, 0xb9aabbe4aaec5ef2ull, 0x6bab3b93d5be6419ull, 0xa4560f9ef72d3d30ull, 0xb3c0bd6129aadd8cull},
+    {0x01f5676a34faf0beull, 0x3ef554fc548299e6ull, 0x2a91b8a41a79c9e5ull, 0x89bc491e09944608ull, 0x0d40cdd59a71e4b4ull, 0xba203eed807e7732ull},
+    {0xa47adaee3d6c9858ull, 0x4c908e69c14723a0ull, 0xc3e6e87ab0f11d1aull, 0xd21aa07cdf88e873ull, 0xadbf7e6dfd20d38cull, 0x5d9da7dadb538509ull},
+};
 
 }  // namespace
 
 int main() {
   if (skip_without_gpu()) return kSkip;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  int dev = 0, major = 0;
+  INGINE_TEST_CUDA(cudaGetDevice(&dev));
+  INGINE_TEST_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  const auto& kLock = major < 9 ? kLockSm86 : kLockSm120;
   bool ok = true;
   uint64_t got[8][kLocks];
   {
