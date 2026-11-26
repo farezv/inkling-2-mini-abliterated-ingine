@@ -205,6 +205,31 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
 
 // Decodes a chunk into 16 bf16x2 words (element pairs 0..15) holding exactly decode_experts' values.
 __device__ __forceinline__ void decode(const Chunk<0>& ch, float factor, uint32_t (&o)[16]) {
+#if !INGINE_SM90
+    // sm_86 (no cvt.e2m1x2): each code pair goes into an f16x2 as code * 2^-14 (sign and the 3 magnitude bits
+    // placed at bits 15 | 11..9; the subnormal 0.5 included). Times the E4M3 scale that is still exact in f16:
+    // code * scale = c * j * 2^-24 with c * j <= 6 significant bits and |v| <= 2688 * 2^-14 (subnormals are
+    // exact multiples of 2^-24). The 2^14 goes into the fp32 factor (exact), so the fp32 product and its
+    // BF16 rounding are the same as code * scale * factor: same values as the sm_90 path, fewer instructions.
+    const uint32_t s2 = f16x2_from_e4m3x2(ch.s);
+    const __half2 sc = *reinterpret_cast<const __half2*>(&s2);
+    const __half2 slo = __low2half2(sc), shi = __high2half2(sc);
+    const float f14 = factor * 16384.f;
+    const uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t ev = words[w] & 0x0f0f0f0fu, od = (words[w] >> 4) & 0x0f0f0f0fu;  // even / odd codes
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            // u: even code of byte b in bits 0..3, odd code in bits 16..19 (other bytes: masked below)
+            const uint32_t u = __byte_perm(ev, od, b | (b << 4) | ((4 + b) << 8) | ((4 + b) << 12));
+            const uint32_t r = ((u << 9) & 0x0e000e00u) | ((u << 12) & 0x80008000u);
+            const __half2 cs = __hmul2(*reinterpret_cast<const __half2*>(&r), w < 2 ? slo : shi);
+            const float2 v = __half22float2(cs);
+            o[4 * w + b] = pack_bf16(v.x * f14, v.y * f14);
+        }
+    }
+#else
     const uint32_t s2 = f16x2_from_e4m3x2(ch.s);
     const __half2 sc = *reinterpret_cast<const __half2*>(&s2);
     const __half2 slo = __low2half2(sc), shi = __high2half2(sc);
@@ -222,6 +247,7 @@ __device__ __forceinline__ void decode(const Chunk<0>& ch, float factor, uint32_
             o[4 * w + b] = pack_bf16(v.x * factor, v.y * factor);
         }
     }
+#endif
 }
 
 __device__ __forceinline__ void decode(const Chunk<1>& ch, float /*factor*/, uint32_t (&o)[16]) {
