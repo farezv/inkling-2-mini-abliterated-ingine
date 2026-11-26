@@ -50,11 +50,14 @@ All shims are in `src/kernels/common/arch.cuh`.
 
 `ctest --test-dir build-sm86 -LE bench` (model dir /mnt/models/ingine/Inkling-2-Mini, pinned revision cea73d6):
 
-* All unit/kernel/model tests pass: core (4), image, kernels_moe, kernels_attn, kernels_head, kernels_dense,
-  kernels_bitlock, model_data, model_layer, model_runtime, model_reuse, prefill_attention/moe/rows,
-  prefill_model_kvbf16/kvfp8, serve_scheduler, serve_server, spec_draft_kernels, spec_accept,
+* At 3c0aebf: 40 tests, 38 passed, 0 failed, 2 skipped: core (4), image, kernels_moe, kernels_attn,
+  kernels_head, kernels_dense, kernels_bitlock, model_data, model_layer, model_runtime (synthetic weights; its
+  ablation-mechanism checks use random synthetic direction files, not the abliteration), model_reuse,
+  model_parity, model_parity_generate, model_parity_spec, model_path, model_path_spec, prefill_attention/moe/
+  rows, prefill_model_kvbf16/kvfp8, serve_scheduler, serve_server, spec_draft_kernels, spec_accept,
   spec_sampling_fidelity, spec_drafter, spec_forced, text (5), vision_kernels, vision_model.
-  Skipped: text_traces (needs recorded traces), model_vision (wants 24,576 MiB free, the 3090 has 23,598).
+  Skipped: text_traces (needs recorded traces), model_vision (wanted 24,576 MiB free; lowered to 22 GiB in
+  9fedec7, then it passes: colours, text in images, image caches, an 1849-token image over four chunks).
 * Bit locks: sm_86 has its own tables (`kLockSm86` in test_bitlock.cpp / test_dense.cpp, chosen by compute
   capability). Router and M = 1 proj/proj_conv/head/attn hashes equal the sm_120 ones; mma-based M >= 2 paths,
   the MoE kernels and a few mix/gates cases differ (tensor-core accumulation and ptxas FMA contraction differ
@@ -80,10 +83,85 @@ All shims are in `src/kernels/common/arch.cuh`.
 
 ## Benchmarks
 
-`ingine-bench --model-dir ... --dense-fp8 --kv-fp8 --max-ctx 32768 --tokens 512 --runs 3` (greedy, median):
+`ingine-bench --model-dir /mnt/models/ingine/Inkling-2-Mini --dense-fp8 --kv-fp8 --max-ctx 32768 --tokens 512
+--runs 3` (greedy unless noted, median of 3; spec = `--spec`, threshold 0.8; prefill = `--tokens 16 --runs 1
+--long-prompt N`, synthetic prompt, chunk 2048). tok/s:
 
 | version | chat M=1 | code M=1 | chat spec | code spec | prefill 2K | prefill 16K |
 |---|---:|---:|---:|---:|---:|---:|
 | phase 1 (b4206be) | 99.7 | 99.0 | 228.0 (3.13 tok/verify) | 214.7 (2.90) | 3,780 | 3,610 |
+| + bit-level E4M3 decode (8162854) | 134.7 | 134.1 | 230.9 | 217.7 | 4,239 | 4,103 |
+| + NVFP4 decode, moe_down, attn (3c0aebf) | **141.6** | **141.1** | **241.6** (3.13) | **227.5** (2.90) | **4,227** | **4,089** |
 
-(spec = `--spec`, threshold 0.8; prefill = `--long-prompt N`, synthetic prompt, chunk 2048.)
+Spec at temperature 1 (`--temperature 1 --spec`, 3c0aebf): chat 227.7, code 257.8 (runs vary 214-279: sampling).
+`--spec-threshold` sweep (0.5 / 0.7 / 0.8 / 0.9 / 0.95, chat): 217 / 228 / 231 / 220 / 224: 0.8 stays the default.
+
+Server, end to end (`ingine-serve` as below, max-ctx 131072, vision on, one request, streamed, tok/s from the
+server log):
+
+| request | prompt | output | prefill | decode |
+|---|---:|---:|---:|---:|
+| migration plan (long generation), temperature 1 | 104 | 5,983 (stop) | 0.26 s | 170.7 |
+| same, temperature 0 | 104 | 6,000 (length) | - | 183.7 |
+| short chat, temperature 0 | 35 | 169 | 0.26 s | 201 |
+| reasoning (effort high) | 78 | 676 | 0.12 s | 234 |
+| 25K-token code prompt + question | 25,294 | 553 | 7.3 s (3,460 tok/s) | 148 |
+| 161K-token code prompt (ctx 196608) | 161,365 | 266 | 59.8 s (2,700 tok/s) | 117 |
+| 225K-token code prompt (ctx 229376, --no-vision) | 224,587 | 334 | 97.0 s (2,316 tok/s) | 102 |
+
+Baselines on this 3090 (from the task brief): NInfer-all IQ4_XS 108 tok/s on long plan generations, 130-157 on
+short prompts; llama.cpp UD-Q4_K_XL 52.6 tok/s short, ~590 tok/s prefill on a 27K prompt.
+
+### What was tried for speed
+
+Profile (nsys, `--cuda-graph-trace=node`, M = 1, after 3c0aebf), per decode step (7.1 ms): moe_up 44 x 33 us,
+proj 48 x 30 us, moe_down 44 x 23 us, attention 40 x 13 us (sliding) + 8 x 12.5 us (full), head 525 us,
+proj_conv 48 x 10.5 us, message_gates 48 x 8.5 us, router 48 x 4.5 us, mix ~5 us each. Gaps between kernels in
+the graph are ~0.1 us; the GPU sits at its 350 W power cap (1.83 GHz SM, 9.5 GHz memory) during decode.
+
+Kept:
+* Bit-level E4M3 decode instead of the cuda_fp8.hpp fallback (FP8 GEMVs were instruction-bound): +35%.
+* NVFP4 decode: nibbles split once per word (`__byte_perm`), the code placed in f16 as code * 2^-14 and the 2^14
+  folded into the fp32 factor (exact, see the comment in moe.cu): moe_up -10%, moe_down -10%.
+* moe_down: one expert per round on sm_86 (288 threads, 2 blocks per SM, the 144 blocks are one wave): -6%.
+* attn M = 1: the sm_90 per-rank combine with a group_barrier (all 128 blocks fit at M = 1): -11%.
+
+Measured and dropped (no gain or slower): moe_down capped at 56 registers (spills, +90%); moe_down with the
+experts of a tile split over 2-8 blocks and a last-block combine (+13-60%: per-block prologue latency); a
+persistent moe_up loop with 1-3 items of weights in flight (+9-17%); a persistent loop for the M = 1 GEMVs
+(+3%); folding the E4M3 2^8 into the GEMV row scale (-2%, not worth an exactness caveat). The remaining gap to
+DRAM bandwidth is per-kernel ramp-up and tail (~5-8 us per weight-streaming kernel, ~400 kernels per token),
+which programmatic dependent launch hides on sm_90+ and sm_86 cannot.
+
+## Memory and context (24 GB)
+
+`--dense-fp8 --kv-fp8 --spec --park-mb 0`, GPU memory after start-up:
+
+| --max-ctx | vision | after start-up | result |
+|---:|---|---:|---|
+| 65536 | on (default park budget) | 21.98 GB | ok |
+| 131072 | on | 23,009 MiB | ok, including a 4,096-token image (largest) |
+| 163840 | on | 23,521 MiB | text ok; a 4,096-token image fails with out of memory (HTTP 500, server stays up) |
+| 196608 | on | 24,033 MiB | text ok (161K-token prompt), large images fail |
+| 229376 | off (`--no-vision`) | 23,903 MiB | ok (224,587-token prompt) |
+| 245760 / 262144 | off | - | out of memory at start-up |
+
+Recommended: `--max-ctx 131072` with vision, or `--max-ctx 229376 --no-vision` for long text.
+
+## Running the server
+
+    ingine-serve --engine --model-dir /mnt/models/ingine/Inkling-2-Mini --host 127.0.0.1 --port 8003 \
+        --max-ctx 131072 --dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --park-mb 0
+
+(binary: `native/build-sm86/apps/serve/ingine-serve`; no `--ablation`: the model id is `inkling-2-mini`.)
+
+## Known issues
+
+* `group_barrier` (router, message_gates, attn M = 1) relies on all CTAs of the grid being resident; checked at
+  launch with the occupancy API (throws if not). The exchange buffers and counters are static device variables:
+  one decode stream per process at a time (true for ingine-serve / bench / validate).
+* Only the orig_* model goldens are checked; the abl_* goldens need the ablation file, which this branch does not
+  load.
+* text_traces is skipped (needs recorded traces that are not in the repository).
+* The 120a path is kept under `#if INGINE_SM90`; a fat build (`-DCMAKE_CUDA_ARCHITECTURES="86;120a"`, CUDA 13.5)
+  compiles and runs on the 3090 (143 tok/s M = 1, sm_86 cubins chosen), but it was not run on Blackwell here.
