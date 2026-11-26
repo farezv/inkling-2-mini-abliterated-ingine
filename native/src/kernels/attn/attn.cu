@@ -1176,6 +1176,68 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
     }
 #else
+  if constexpr (M == 1) {  // sm_86, M = 1: the sm_90 split with a global-counter barrier
+    // every partial of the head is written, and every block of the head is done reading the ring
+    group_barrier(&attn_bar[g], CS);  // M = 1: all 128 blocks are resident (checked at launch)
+    if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
+        __threadfence();
+        if (atomicAdd(p.counter, 1) == HKV - 1) {
+            __threadfence();
+            for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
+            *p.counter = 0;
+        }
+    }
+
+    // block `rank` outputs dims 8 rank .. 8 rank + 7 of every row: thread (row, dim) = (tid / 8, tid % 8)
+    if (tid < ROWS * OD) {
+        const int row = tid / OD, dim = rank * OD + tid % OD;
+        const float* src = p.part + size_t(g * CS) * ROWS * PSTR + row * PSTR;
+        float2 ml[CS];
+        float o[CS];
+#pragma unroll
+        for (int q = 0; q < CS; ++q) {
+            ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
+            o[q] = __ldcg(src + q * ROWS * PSTR + dim);
+        }
+        const float sink = sm[L::SINK + row] * LOG2E;
+        float mx = sink;
+#pragma unroll
+        for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
+        float l = exp2f(sink - mx), a = 0.f;
+#pragma unroll
+        for (int q = 0; q < CS; ++q) {
+            const float f = exp2f(ml[q].x - mx);
+            l += ml[q].y * f;
+            a += o[q] * f;
+        }
+        const float gate = 1.f / (1.f + expf(-sm[L::GATE + tid]));
+        p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
+    }
+
+    // owner: the global writes, at the end so they delay nothing (and, for M > 1 on a ring, because the
+    // overwritten slots were still being read)
+    if (owner) {
+        for (int idx = tid; idx < 2 * M * 16; idx += NT) {  // new K/V rows
+            const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
+            const int row = FULL ? p0 + m : (p0 + m) & (WIN - 1);
+            const uint4 u = reinterpret_cast<const uint4*>(&s_nkv[kv][m][0])[c8];
+            CT* const dst = (kv ? vc : kc) + (size_t(row) * HKV + g) * D;
+            if constexpr (F8) {  // exact: the values are E4M3 already
+                float f[8];
+                unpack8(u, f);
+                reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                               pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+            } else {
+                reinterpret_cast<uint4*>(dst)[c8] = u;
+            }
+        }
+        for (int idx = tid; idx < 3 * 2 * D; idx += NT) {  // conv states of this head's channels
+            const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
+            (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = sm[L::NST + idx];
+        }
+        if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
+    }
+  } else {
     // sm_86: no cluster barrier and no guarantee that the 128 blocks are resident together (M > 1 needs
     // ~70 KB of shared memory per block: one block per SM, 82 SMs). The last block of the head to finish
     // (counter attn_bar[g]) does what follows the barrier for the whole head: the outputs of all 128 dims
@@ -1259,6 +1321,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         const float gate = 1.f / (1.f + expf(-gv));
         p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
     }
+  }
 #endif
 }
 
@@ -1280,6 +1343,9 @@ Kernel kernel_of() {
         const KernelFn f = attn_decode_kernel<M, FULL, F8>;
         if (device_has_sm90()) CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8>::BYTES)));
+        // sm_86, M = 1: the group_barrier needs all CS * HKV blocks resident at once
+        if (M == 1 && !device_has_sm90() && !co_resident(reinterpret_cast<const void*>(f), CS * HKV, NT, Smem<M, F8>::BYTES))
+            throw std::runtime_error("attn: the M = 1 decode grid does not fit on the device at once");
         return Kernel{f, M, Smem<M, F8>::BYTES};
     }();
     return k;

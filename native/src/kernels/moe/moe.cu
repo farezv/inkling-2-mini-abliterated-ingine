@@ -65,7 +65,16 @@ constexpr int MAXM = 8;
 constexpr int TILE = 16;                    // weight rows per block
 constexpr int UP_WARPS = H / 128;           // 18: one column group of W13 per warp
 constexpr int DOWN_GROUPS = I / 128;        // 9 column groups of W2
-constexpr int DOWN_PAR = 2;                 // experts per round
+// experts per round. sm_86: one expert per round (288 threads): at 76-84 registers two blocks fit per SM, so
+// the 144 blocks are one wave on 82 SMs (with two experts per round, 576 threads, one block per SM: two waves)
+#ifndef DOWN_PAR_SM86
+#define DOWN_PAR_SM86 1
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+constexpr int DOWN_PAR = DOWN_PAR_SM86;
+#else
+constexpr int DOWN_PAR = 2;
+#endif
 constexpr int DOWN_WARPS = DOWN_GROUPS * DOWN_PAR;
 
 // ------------------------------------------------------------------------------------------- loads
@@ -548,7 +557,8 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
     require(act && idx && wts && w2 && w2_scale && conv_w && conv_state && out, "moe_down: null argument");
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     const bool nv = fmt == Format::NVFP4;
-    launch(nv ? moe_down_kernel<0> : moe_down_kernel<1>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx,
+    launch(nv ? moe_down_kernel<0> : moe_down_kernel<1>, dim3(H / TILE),
+           (device_has_sm90() ? 2 : DOWN_PAR_SM86) * DOWN_GROUPS * 32, pdl, stream, act, idx,
            wts, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr,
            M, conv_w, conv_state, out, conv_hist);
 }
