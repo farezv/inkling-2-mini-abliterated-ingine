@@ -18,6 +18,9 @@
 //   score) without a serial argmax chain; lanes 0..7 then write idx and wts = s / (sum s + 1e-20) * 8.
 // * pdl=True: weights and bias are loaded before griddepcontrol.wait (pdl_wait_fenced: ptxas would sink
 //   them below a plain wait), the activations after it.
+// sm_86 (no clusters): the same CL CTAs as a plain grid; every CTA writes its logits to a global exchange
+// buffer (router_xchg), a group_barrier (common/arch.cuh) replaces the cluster wait + mbarrier, and CTA m
+// reads token m's 128 logits back (ld.cg). Same arithmetic, so the same bits.
 // Ported from engine/csrc/dense/router.cu (torch launchers -> raw pointers; mbarrier exchange).
 #include <cooperative_groups.h>
 
@@ -38,6 +41,11 @@ constexpr int EXPERTS = 128, TOPK = 8;
 // L2 class of the weight loads (l2.cuh): none (see gates.cu: evict-last residency made the step slower)
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::none;
 
+// (declared in every compilation pass: nvcc registers device variables from the host pass)
+// sm_86 exchange: logits [8 tokens][128] and the barrier counter (kernels of a stream run one at a time)
+__device__ float router_xchg[8 * EXPERTS];
+__device__ unsigned router_bar;
+
 template <int CL, bool WF32, int M>
 __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bfloat16* __restrict__ x,
                                                                    const void* __restrict__ w,
@@ -49,13 +57,16 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bf
   constexpr int CH = H / (EPC * 32);
   __shared__ __align__(16) __nv_bfloat16 xs[M][H];
   __shared__ __align__(16) float logits[EXPERTS];  // token `rank`'s logits (CTAs rank < M)
+#if INGINE_SM90
   __shared__ __align__(8) uint64_t mbar;           // completes when the 128 logits arrived
+#endif
   __shared__ __align__(16) float part[M][RPC];     // this CTA's logits
   __shared__ unsigned long long keys[EXPERTS];    // selection keys of sigmoid + bias
   __shared__ int cnt[NT];                          // partial ranks
   __shared__ float sel_s[TOPK];
   __shared__ int sel_e[TOPK];
 
+#if INGINE_SM90
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
   const uint32_t logits_u = smem_u32(logits), mb = smem_u32(&mbar);
@@ -65,6 +76,9 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bf
     if (rank < M) mb_expect(mb, 4u * EXPERTS);
   }
   cluster_arrive_relaxed();
+#else
+  const int rank = blockIdx.x;
+#endif
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int row = rank * RPC + warp;
 
@@ -115,6 +129,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bf
   // gather the CTA's RPC logits of each token, then one 16-byte store per (token, 4 rows)
   if (lane < M) part[lane][warp] = logit;
   __syncthreads();
+#if INGINE_SM90
   cluster_wait();  // every CTA has started and initialised its barrier
   if (t < M * (RPC / 4)) {
     const int tok = t % M, grp = t / M;
@@ -123,6 +138,16 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const __nv_bf
   }
   if (rank >= M) return;
   mb_wait(mb);
+#else
+  if (t < M * RPC) {
+    const int tok = t / RPC, r = t % RPC;
+    __stcg(&router_xchg[tok * EXPERTS + rank * RPC + r], part[tok][r]);
+  }
+  group_barrier(&router_bar, CL);
+  if (rank >= M) return;
+  if (t < EXPERTS) logits[t] = __ldcg(&router_xchg[rank * EXPERTS + t]);
+  __syncthreads();
+#endif
 
   // selection: unique 39-bit keys (order-preserving bits of v, then 127 - e: ties go to the lower expert),
   // rank = number of greater keys, counted by all NT threads (NT / 128 parts of the key range)
@@ -191,6 +216,7 @@ void launch_router(int M, const __nv_bfloat16* x, const void* w, const float* bi
 // 16-CTA clusters need the non-portable opt-in and a GPC with 16 free SMs; fall back to 8 otherwise.
 int router_cluster_size() {
   static const int cl = [] {
+    if (!device_has_sm90()) return 16;  // sm_86: a plain grid of 16 CTAs
     auto k = router_kernel<16, true, 8>;
     if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
       (void)cudaGetLastError();

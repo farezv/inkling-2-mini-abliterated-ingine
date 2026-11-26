@@ -215,9 +215,13 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1
 // 2 E4M3 (low 16 bits of u) -> BF16x2, exact: one instruction (cvt.rn.bf16x2.e4m3x2; through FP16 and
 // FP32 it took four, 16 per mma)
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
+#if INGINE_SM90
   uint32_t r;
   asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
   return r;
+#else
+  return sw_e4m3x2_to_bf16x2(u & 0xffffu);  // sm_86: exact bit-level decode (common/arch.cuh)
+#endif
 }
 
 #ifndef MMA_U_BF16

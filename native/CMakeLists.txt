@@ -1,16 +1,20 @@
 # Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
 cmake_minimum_required(VERSION 3.28)
 
-# ingine is compiled only for sm_120a (RTX 5090 class). Set and validate the architecture before
-# CUDA compiler detection.
+# ingine targets sm_120a (RTX 5090 class) and, on the ampere-sm86 branch, sm_86 (RTX 3090 class: no
+# thread-block clusters, no programmatic dependent launch, no hardware FP4/FP8 conversions; see AMPERE.md).
+# Set and validate the architecture before CUDA compiler detection. Both may be built into one binary
+# ("86;120a"); the kernels pick their path per __CUDA_ARCH__ and the host per device at run time.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA architectures to build")
 endif()
-if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
-  message(FATAL_ERROR
-    "ingine supports only CMAKE_CUDA_ARCHITECTURES=120a; got "
-    "'${CMAKE_CUDA_ARCHITECTURES}'")
-endif()
+foreach(_arch ${CMAKE_CUDA_ARCHITECTURES})
+  if(NOT _arch MATCHES "^(120a|86)(-real)?$")
+    message(FATAL_ERROR
+      "ingine supports only CMAKE_CUDA_ARCHITECTURES 120a and/or 86; got "
+      "'${CMAKE_CUDA_ARCHITECTURES}'")
+  endif()
+endforeach()
 
 # Prefer the installer's private toolkit, then /opt/cuda, when nvcc is not chosen explicitly.
 if(NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})

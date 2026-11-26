@@ -8,6 +8,8 @@
 // cluster wait; every barrier completes one phase (parity 0) per launch.
 #pragma once
 
+#include "kernels/common/arch.cuh"
+
 #include <cstdint>
 
 namespace ingine::kernels::dense {
@@ -15,6 +17,9 @@ namespace ingine::kernels::dense {
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
+
+#if INGINE_SM90  // distributed shared memory: sm_90+ only (sm_86 exchanges through global memory)
+
 // address `a` (this CTA's shared memory) in CTA `rank` of the cluster
 __device__ __forceinline__ uint32_t remote(uint32_t a, int rank) {
   uint32_t o;
@@ -46,5 +51,7 @@ __device__ __forceinline__ void mb_wait(uint32_t mb) {
       "{\n .reg .pred p;\n W: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n @!p bra W;\n}" ::"r"(mb)
       : "memory");
 }
+
+#endif  // INGINE_SM90
 
 }  // namespace ingine::kernels::dense

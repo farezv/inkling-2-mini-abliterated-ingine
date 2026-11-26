@@ -75,9 +75,13 @@
 //   bytes in flight: the M = 1 kernels already use 128 registers). M > 1: see the main loop above.
 // * Capturable: no allocation, no host sync, current stream; positions come from `pos` on the device.
 // * Positions are int32 on the device (row offsets 64-bit); the host caps full caches at 2^30 rows.
+// sm_86 (no clusters, no PDL): the 128 blocks are a plain grid (co-residency checked at launch), the
+// cluster barrier is a group_barrier over the head's 16 blocks (counter attn_bar[g]); the partials
+// already go through the workspace (st.cg / ld.cg), so the results are the same bits.
 // Ported from engine/csrc/attn/attn.cu (kernel bodies unchanged; torch launcher -> raw pointers).
 #include "kernels/attn/attn.h"
 
+#include "kernels/common/arch.cuh"
 #include "kernels/common/l2.cuh"
 
 #include "core/device.h"
@@ -116,6 +120,9 @@ constexpr int PSTR = D + 4;
 constexpr size_t ws_bytes(int M) { return WS_PART + size_t(HKV) * CS * GQA * M * PSTR * 4; }
 
 constexpr int NT = 256;  // threads per block (8 warps) for every M
+
+// (declared in every pass: nvcc registers device variables from the host pass)
+__device__ unsigned attn_bar[HKV];  // sm_86: per-head barrier counters (replace the cluster barrier)
 
 // dynamic shared memory layout (floats), per M
 template <int M, bool F8 = false>
@@ -500,8 +507,10 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         if (c0 + STEP < old_end) load_rp(B, c0 + STEP);
     }
     // a loop ptxas cannot see through: it would sink the loads above below a plain wait
+#if INGINE_SM90
 #pragma unroll 1
     for (int i = 0; i <= p.zero; ++i) asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
     for (int i = tid; i < M * GQA * D / 4; i += NT)       // q rows of heads 3g..3g+2 are contiguous
         cp16(sm + L::Q + 4 * i, p.proj + size_t(i / (GQA * D / 4)) * R + g * GQA * D + 4 * (i % (GQA * D / 4)));
     for (int i = tid; i < M * GQA * DREL / 4; i += NT)
@@ -542,7 +551,9 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
     }
     // dependents (proj_conv) may launch now: their weight stream queues behind this block's K/V requests
+#if INGINE_SM90
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 
     // ---- q and rel post-processing, once per block. q: one warp per row (lane = 4 dims); rel: one
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
@@ -1102,7 +1113,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
     }
     // every partial of the head is written, and every block of the head is done reading the ring
+#if INGINE_SM90
     asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+#else
+    group_barrier(&attn_bar[g], CS);
+#endif
     if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
         __threadfence();
         if (atomicAdd(p.counter, 1) == HKV - 1) {
@@ -1179,8 +1194,11 @@ template <int M, bool FULL, bool F8>
 Kernel kernel_of() {
     static const Kernel k = [] {
         const KernelFn f = attn_decode_kernel<M, FULL, F8>;
-        CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+        if (device_has_sm90()) CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8>::BYTES)));
+        // sm_86: the per-head group_barrier needs all CS * HKV blocks resident at once
+        if (!device_has_sm90() && !co_resident(reinterpret_cast<const void*>(f), CS * HKV, NT, Smem<M, F8>::BYTES))
+            throw std::runtime_error("attn: the decode grid does not fit on the device at once");
         return Kernel{f, M, Smem<M, F8>::BYTES};
     }();
     return k;
@@ -1213,7 +1231,7 @@ cudaLaunchConfig_t launch_config(const Kernel& k, cudaStream_t stream, cudaLaunc
     attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[1].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attrs;
-    cfg.numAttrs = 2;
+    cfg.numAttrs = device_has_sm90() ? 2 : 0;  // sm_86: a plain launch
     return cfg;
 }
 
@@ -1232,6 +1250,13 @@ int max_active_clusters(int M, int window) {
     cudaLaunchConfig_t cfg = launch_config(k, nullptr, attrs);
     cfg.numAttrs = 1;  // occupancy: the cluster shape only
     int n = 0;
+    if (!device_has_sm90()) {  // sm_86: groups of CS co-resident blocks
+        int dev = 0, sms = 0, per_sm = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, NT, k.smem));
+        return per_sm * sms / CS;
+    }
     CUDA_CHECK(cudaOccupancyMaxActiveClusters(&n, k.fn, &cfg));
     return n;
 }

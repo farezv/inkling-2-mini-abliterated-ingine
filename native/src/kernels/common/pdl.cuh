@@ -30,15 +30,29 @@
 // list and seq the same way before its pdl_wait() (to wait for the CPU tier beside hot_down).
 // Both device helpers are no-ops in ordinary launches, so the same kernel serves eager prefill and
 // captured decode.
+#include "kernels/common/arch.cuh"
+
 #include <cuda_runtime.h>
 
 #include <utility>
 
 namespace ingine::kernels {
 
-__device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;"); }
+// sm_86 has no PDL: launches are plain stream-ordered launches (pdl_launch drops the attribute), so both
+// are no-ops there.
+__device__ __forceinline__ void pdl_trigger() {
+#if INGINE_SM90
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
 
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ __forceinline__ void pdl_wait() {
+#if INGINE_SM90
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
 
 // `pointer` without its kernel-parameter provenance (see above): loads through it are coherent.
 template <class T>
@@ -68,7 +82,7 @@ cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::si
     attr[0].id                                         = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs                                          = attr;
-    cfg.numAttrs                                       = 1;
+    cfg.numAttrs                                       = device_has_sm90() ? 1 : 0;
     return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
 }
 

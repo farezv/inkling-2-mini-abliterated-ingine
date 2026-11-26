@@ -43,6 +43,7 @@
 // Ported from engine/csrc/moe/moe.cu (kernel bodies unchanged; torch launchers -> raw pointers).
 #include "kernels/moe/moe.h"
 
+#include "kernels/common/arch.cuh"
 #include "kernels/common/l2.cuh"
 
 #include "core/device.h"
@@ -159,13 +160,22 @@ __device__ __forceinline__ Chunk<FMT> load_chunk(const uint8_t* codes, const uin
 
 // ------------------------------------------------------------------------------------------ decode
 
+// sm_86 has no FP8/FP4 conversion instructions: exact bit-level decodes (common/arch.cuh), same values.
 __device__ __forceinline__ uint32_t f16x2_from_e4m3x2(uint16_t v) {
+#if INGINE_SM90
     uint32_t r;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
     return r;
+#else
+    return sw_e4m3x2_to_f16x2(v);
+#endif
 }
 
 __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) {
+#if !INGINE_SM90
+#pragma unroll
+    for (int b = 0; b < 4; ++b) h[b] = sw_e2m1x2_to_f16x2((w >> (8 * b)) & 0xffu);
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -176,6 +186,7 @@ __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) 
         "}"
         : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
         : "r"(w));
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
@@ -266,8 +277,21 @@ __device__ __forceinline__ void load_x(Frag<FMT>& f, const __nv_bfloat16* xrow, 
 }
 
 // Programmatic dependent launch (no-ops when the kernel is launched without the PDL attribute).
-__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
-__device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+// sm_86: no PDL (compiler barriers only; the launcher drops the attribute).
+__device__ __forceinline__ void pdl_wait() {
+#if INGINE_SM90
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_trigger() {
+#if INGINE_SM90
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
 
 template <int FMT>
 __device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4]) {
@@ -499,7 +523,7 @@ void launch(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStr
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr;
-    cfg.numAttrs = pdl ? 1 : 0;
+    cfg.numAttrs = pdl && device_has_sm90() ? 1 : 0;
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<Params>(args)...));
 }
 

@@ -26,6 +26,10 @@
 // Every CTA sums the received partials in the same order, so all CTAs use identical g and norms.
 // pdl=True: all weight copies/loads are issued before griddepcontrol.wait (pdl_wait_fenced: ptxas would sink
 // them below a plain wait), h/msg are read after it.
+// sm_86 (no clusters): the G * CL CTAs are a plain grid; each exchange goes through global memory
+// (gates_g / gates_ss: every CTA writes its part once, a group_barrier over the gate's CL CTAs, every CTA
+// reads all parts with ld.cg in the same order), so all CTAs still see identical g and norms, and the
+// results are the same bits.
 // Ported from engine/csrc/dense/gates.cu (torch launchers -> raw pointers). Results are bit-identical to that
 // kernel: same thread layout, expressions and order of every FP32 sum; changed are the barriers (norms of
 // several tokens in one reduction, tokens staged in groups, single-barrier block sums, mbarrier exchanges),
@@ -52,6 +56,13 @@ constexpr int RANK = 64;
 // slower with it: their fetch already overlaps the previous kernel, and the L2 (~96 MB) then has ~25 MB
 // left for everything else.
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::none;
+
+// (declared in every compilation pass: nvcc registers device variables from the host pass)
+// sm_86 exchange buffers per gate (G <= 3, M <= 8, CL <= 16) and barrier counters (one stream: the kernels
+// run one at a time)
+__device__ float gates_g[3][8][RANK];
+__device__ float gates_ss[3][16][8];
+__device__ unsigned gates_bar[3];
 
 struct GateArgs {
   const float* h;    // [G, M, H], or [M, H] read by every gate (h_shared)
@@ -97,15 +108,20 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
   __shared__ __align__(16) float part[M][2][C::RPC];  // per-half partial dots
   __shared__ __align__(16) float ssall[CL][4 * MQ];   // per-CTA sums of squares of the gated output, received
   __shared__ float red[C::NW * 32], red2[C::NW * 32];
+#if INGINE_SM90
   __shared__ __align__(8) uint64_t mbar[2];  // g, sums of squares
 
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
+#else
+  const int rank = blockIdx.x % CL;
+#endif
   const int g = blockIdx.x / CL;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int rl = warp >> 1, half = warp & 1;  // down projection: warp = (row_local, half)
   const float* hg = a.h + (a.h_shared ? size_t(0) : size_t(g) * M * H);
   const float* mg = a.msg + size_t(g) * M * H;
+#if INGINE_SM90
   const uint32_t mb_g = smem_u32(&mbar[0]), mb_s = smem_u32(&mbar[1]);
   if (t == 0) {
     mb_init(mb_g);
@@ -115,6 +131,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
     mb_expect(mb_s, 16u * CL * MQ);
   }
   cluster_arrive_relaxed();  // waited for before the first remote store
+#endif
 
   // forget/gain slices (padded rows) -> shared memory, asynchronous, waited for before the forget/gain phase
   const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
@@ -199,6 +216,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
   }
   __syncthreads();
 
+#if INGINE_SM90
   cluster_wait();  // all CTAs resident, barriers initialised: remote stores may start
   if (t < M * CL) {  // thread (token m, destination d): the token's 4 rows as one 16-byte store
     const int m = t % M, d = t / M;
@@ -208,6 +226,16 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
                                  round_bf16(p0.w + p1.w));
     st_async4(remote(smem_u32(&gall[m][rank * C::RPC]), d), v, remote(mb_g, d));
   }
+#else
+  if (t < M) {  // token t's 4 rows, once, to the gate's exchange buffer
+    const int m = t;
+    const float4 p0 = *reinterpret_cast<const float4*>(&part[m][0][0]);
+    const float4 p1 = *reinterpret_cast<const float4*>(&part[m][1][0]);
+    const float4 v = make_float4(round_bf16(p0.x + p1.x), round_bf16(p0.y + p1.y), round_bf16(p0.z + p1.z),
+                                 round_bf16(p0.w + p1.w));
+    __stcg(reinterpret_cast<float4*>(&gates_g[g][m][rank * C::RPC]), v);
+  }
+#endif
   // this thread's channel inputs fly during the exchange
   const int c = rank * C::CPC + t;
   const bool own = t < C::CPC;
@@ -223,8 +251,15 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
     nw = a.norm_w[size_t(g) * H + c];
   }
   asm volatile("cp.async.wait_all;" ::: "memory");
+#if INGINE_SM90
   __syncthreads();  // forget/gain slices from all threads' copies are visible
   mb_wait(mb_g);
+#else
+  group_barrier(&gates_bar[g], CL);  // (its __syncthreads also publishes the forget/gain slices)
+  for (int k = t; k < M * RANK / 4; k += C::NT)
+    reinterpret_cast<float4*>(&gall[0][0])[k] = __ldcg(reinterpret_cast<const float4*>(&gates_g[g][0][0]) + k);
+  __syncthreads();
+#endif
 
   // forget / gain: one thread per channel; its two weight rows are read as 16-byte chunks from the padded
   // slices (8 consecutive threads hit 8 distinct bank groups), g is a broadcast read
@@ -270,6 +305,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
 
   // per-token sums of squares of this CTA's channels, sent to every CTA
   block_sum_bcast<M, C::NW>(sq, red);
+#if INGINE_SM90
   if (t < CL) {  // to CTA t: the M sums as 16-byte stores
     float r[4 * MQ] = {};
 #pragma unroll
@@ -280,6 +316,17 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
                 remote(mb_s, t));
   }
   mb_wait(mb_s);
+#else
+  if (t < M) {
+    float mine = sq[0];
+#pragma unroll
+    for (int m = 1; m < M; ++m) mine = t == m ? sq[m] : mine;
+    __stcg(&gates_ss[g][rank][t], mine);
+  }
+  group_barrier(&gates_bar[g], CL);
+  if (t < CL * M) ssall[t / M][t % M] = __ldcg(&gates_ss[g][t / M][t % M]);
+  __syncthreads();
+#endif
 
   if (own) {
 #pragma unroll
