@@ -206,8 +206,9 @@ int main() {
   }
   std::size_t free_bytes = 0, total = 0;
   INGINE_TEST_CUDA(cudaMemGetInfo(&free_bytes, &total));
-  if (free_bytes < (std::size_t(24) << 30)) {
-    std::printf("skip: %zu MiB of GPU memory free, 24576 needed (is a server running?)\n", free_bytes >> 20);
+  // ampere-sm86: 22 GiB (a 24 GB RTX 3090 has ~23.6 GiB free; the test runs at max_ctx 16384)
+  if (free_bytes < (std::size_t(22) << 30)) {
+    std::printf("skip: %zu MiB of GPU memory free, 22528 needed (is a server running?)\n", free_bytes >> 20);
     return ingine::test::kSkip;
   }
   const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(dir);
