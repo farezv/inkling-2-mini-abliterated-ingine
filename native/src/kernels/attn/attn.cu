@@ -75,9 +75,9 @@
 //   bytes in flight: the M = 1 kernels already use 128 registers). M > 1: see the main loop above.
 // * Capturable: no allocation, no host sync, current stream; positions come from `pos` on the device.
 // * Positions are int32 on the device (row offsets 64-bit); the host caps full caches at 2^30 rows.
-// sm_86 (no clusters, no PDL): the 128 blocks are a plain grid (co-residency checked at launch), the
-// cluster barrier is a group_barrier over the head's 16 blocks (counter attn_bar[g]); the partials
-// already go through the workspace (st.cg / ld.cg), so the results are the same bits.
+// sm_86 (no clusters, no PDL): the 128 blocks are a plain grid; instead of the cluster barrier the last
+// block of each head to finish (arrival counter) combines the head's partials (already in the workspace)
+// for all 128 dims and does the ring writes that had to wait; same arithmetic, so the same bits.
 // Ported from engine/csrc/attn/attn.cu (kernel bodies unchanged; torch launcher -> raw pointers).
 #include "kernels/attn/attn.h"
 
@@ -122,7 +122,8 @@ constexpr size_t ws_bytes(int M) { return WS_PART + size_t(HKV) * CS * GQA * M *
 constexpr int NT = 256;  // threads per block (8 warps) for every M
 
 // (declared in every pass: nvcc registers device variables from the host pass)
-__device__ unsigned attn_bar[HKV];  // sm_86: per-head barrier counters (replace the cluster barrier)
+__device__ unsigned attn_bar[HKV];  // sm_86: per-head arrival counters (replace the cluster barrier)
+__device__ uint4 attn_stash[HKV][2][MAXM][D / 8];  // sm_86: the call's new K/V rows of a ring, M > 1
 
 // dynamic shared memory layout (floats), per M
 template <int M, bool F8 = false>
@@ -1112,12 +1113,9 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             }
         }
     }
-    // every partial of the head is written, and every block of the head is done reading the ring
 #if INGINE_SM90
+    // every partial of the head is written, and every block of the head is done reading the ring
     asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
-#else
-    group_barrier(&attn_bar[g], CS);
-#endif
     if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
         __threadfence();
         if (atomicAdd(p.counter, 1) == HKV - 1) {
@@ -1176,6 +1174,91 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
         if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
     }
+#else
+    // sm_86: no cluster barrier and no guarantee that the 128 blocks are resident together (M > 1 needs
+    // ~70 KB of shared memory per block: one block per SM, 82 SMs). The last block of the head to finish
+    // (counter attn_bar[g]) does what follows the barrier for the whole head: the outputs of all 128 dims
+    // (same expressions and order as the per-rank split, so the same bits) and, on a ring with M > 1, the
+    // write of the call's K/V rows, which the other blocks may still read until then (the owner stashes
+    // them in attn_stash). Everything else the owner writes is safe right away: the conv-state channels are
+    // read by the owner only, full-layer rows >= p0 are never read as cached keys, and an M = 1 ring slot
+    // holds an entry at distance 1024 either way.
+    __shared__ int s_last;
+    constexpr bool STASH = !FULL && M > 1;
+    if (owner) {
+        for (int idx = tid; idx < 2 * M * 16; idx += NT) {  // new K/V rows
+            const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
+            const uint4 u = reinterpret_cast<const uint4*>(&s_nkv[kv][m][0])[c8];
+            if constexpr (STASH) {
+                __stcg(&attn_stash[g][kv][m][c8], u);
+            } else {
+                const int row = FULL ? p0 + m : (p0 + m) & (WIN - 1);
+                CT* const dst = (kv ? vc : kc) + (size_t(row) * HKV + g) * D;
+                if constexpr (F8) {  // exact: the values are E4M3 already
+                    float f[8];
+                    unpack8(u, f);
+                    reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                } else {
+                    reinterpret_cast<uint4*>(dst)[c8] = u;
+                }
+            }
+        }
+        for (int idx = tid; idx < 3 * 2 * D; idx += NT) {  // conv states of this head's channels
+            const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
+            (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = sm[L::NST + idx];
+        }
+        if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
+    }
+    __syncthreads();  // this block's partial, stash and reads of the ring are done
+    if (tid == 0) {
+        __threadfence();
+        s_last = atomicAdd(&attn_bar[g], 1u) % CS == CS - 1;
+        __threadfence();
+    }
+    __syncthreads();
+    if (!s_last) return;
+    if constexpr (STASH) {  // every block of the head is done reading the ring
+        for (int idx = tid; idx < 2 * M * 16; idx += NT) {
+            const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
+            const int row = (p0 + m) & (WIN - 1);
+            reinterpret_cast<uint4*>((kv ? vc : kc) + (size_t(row) * HKV + g) * D)[c8] = __ldcg(&attn_stash[g][kv][m][c8]);
+        }
+        if (tid == NT - 1) {  // kpos is read by every head: the last head writes it
+            __threadfence();
+            if (atomicAdd(p.counter, 1) == HKV - 1) {
+                __threadfence();
+                for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
+                *p.counter = 0;
+            }
+        }
+    }
+    for (int i = tid; i < ROWS * D; i += NT) {
+        const int row = i / D, dim = i % D;
+        const float* src = p.part + size_t(g * CS) * ROWS * PSTR + row * PSTR;
+        float2 ml[CS];
+        float o[CS];
+#pragma unroll
+        for (int q = 0; q < CS; ++q) {
+            ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
+            o[q] = __ldcg(src + q * ROWS * PSTR + dim);
+        }
+        const float sink = sm[L::SINK + row] * LOG2E;
+        float mx = sink;
+#pragma unroll
+        for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
+        float l = exp2f(sink - mx), a = 0.f;
+#pragma unroll
+        for (int q = 0; q < CS; ++q) {
+            const float f = exp2f(ml[q].x - mx);
+            l += ml[q].y * f;
+            a += o[q] * f;
+        }
+        const float gv = __ldcg(p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim);
+        const float gate = 1.f / (1.f + expf(-gv));
+        p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
+    }
+#endif
 }
 
 void require(bool ok, const char* what) {
@@ -1196,9 +1279,6 @@ Kernel kernel_of() {
         const KernelFn f = attn_decode_kernel<M, FULL, F8>;
         if (device_has_sm90()) CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8>::BYTES)));
-        // sm_86: the per-head group_barrier needs all CS * HKV blocks resident at once
-        if (!device_has_sm90() && !co_resident(reinterpret_cast<const void*>(f), CS * HKV, NT, Smem<M, F8>::BYTES))
-            throw std::runtime_error("attn: the decode grid does not fit on the device at once");
         return Kernel{f, M, Smem<M, F8>::BYTES};
     }();
     return k;
